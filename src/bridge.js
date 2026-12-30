@@ -1,3 +1,4 @@
+import { isKitsu } from './anime.js';
 import { strings } from './i18n.js';
 
 const DEDUPE_MS = 10 * 60 * 1000; // how long a fresh request counts as "searching" before we offer the button again
@@ -5,6 +6,12 @@ const ARM_MS = 60 * 1000; // after the first "delete" selection, how long the co
 const REMOVED_MS = 2 * 60 * 1000; // repeated confirm requests right after a delete (player probes) are not errors
 const FINISHED = ['completed', 'failed', 'aborted', 'cancelled', 'orphaned'];
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// "tt123", "tvdb123" and "tmdb123" the way the lookup of Radarr and Sonarr expects them.
+const lookupTerm = (id) => (id.startsWith('tt') ? `imdb:${id}` : id.replace(/^(tvdb|tmdb)/, '$1:'));
+
+// A season is a number, or "e58" for "the season with episode 58" when a show is counted straight through.
+const runningNumber = (season) => (typeof season === 'string' ? Number(season.slice(1)) : undefined);
 
 const progress = (rows) => {
   const size = rows.reduce((sum, row) => sum + (row.size || 0), 0);
@@ -14,7 +21,7 @@ const progress = (rows) => {
 
 // All the Radarr/Sonarr logic: working out what state a title is in, requesting it, and (optionally) deleting it.
 // Streams are only offered for what is actually configured.
-export function createBridge({ config, radarr, sonarr, now = Date.now, sleep = defaultSleep }) {
+export function createBridge({ config, radarr, sonarr, anime = null, now = Date.now, sleep = defaultSleep }) {
   const t = strings(config.locale);
   const doneHint = config.doneHint || t.doneHint;
   const requested = new Map(); // key -> timestamp of the last request
@@ -88,7 +95,7 @@ export function createBridge({ config, radarr, sonarr, now = Date.now, sleep = d
   // ---- movies (Radarr) ----
 
   async function movieState(imdb) {
-    const [movie] = await radarr.get(`/movie/lookup?term=imdb:${imdb}`);
+    const [movie] = await radarr.get(`/movie/lookup?term=${lookupTerm(imdb)}`);
     if (!movie) return { movie: null, state: 'unknown' };
     if (!movie.id) return { movie, state: 'new' };
     // The lookup payload has no `hasFile`; an existing file shows up as `movieFile`.
@@ -156,8 +163,19 @@ export function createBridge({ config, radarr, sonarr, now = Date.now, sleep = d
   const inSeason = (row, season) => (row.episode?.seasonNumber ?? row.seasonNumber) === season;
   const seasonQueue = async (id, season) => (await sonarr.get(`/queue/details?seriesId=${id}&includeEpisode=true`)).filter((row) => inSeason(row, season));
 
+  const episodeByRunningNumber = async (id, number) => (await sonarr.get(`/episode?seriesId=${id}`)).find((e) => e.absoluteEpisodeNumber === number);
+
+  // Finds the season of an episode that is only known by its running number. That needs the episode list, which Sonarr
+  // has once the series was added. Until then the season stays open.
+  async function placeAnime({ id, season, episode, absolute }) {
+    if (absolute === undefined) return { id, season, episode };
+    const [series] = await sonarr.get(`/series/lookup?term=${lookupTerm(id)}`);
+    const match = series?.id && (await episodeByRunningNumber(series.id, absolute));
+    return match ? { id, season: match.seasonNumber, episode: match.episodeNumber } : { id, season: `e${absolute}` };
+  }
+
   async function seriesState(imdb, season, episode) {
-    const [series] = await sonarr.get(`/series/lookup?term=imdb:${imdb}`);
+    const [series] = await sonarr.get(`/series/lookup?term=${lookupTerm(imdb)}`);
     if (!series) return { series: null, state: 'unknown' };
     if (!series.id) return { series, state: 'new' };
     const episodes = await sonarr.get(`/episode?seriesId=${series.id}`);
@@ -169,8 +187,9 @@ export function createBridge({ config, radarr, sonarr, now = Date.now, sleep = d
     return { series, state: wasRequestedRecently(seasonKey(imdb, season)) ? 'requested' : 'new' };
   }
 
-  async function requestSeason(imdb, season) {
-    const [lookup] = await sonarr.get(`/series/lookup?term=imdb:${imdb}`);
+  async function requestSeason(imdb, wanted, isAnime) {
+    let season = wanted;
+    const [lookup] = await sonarr.get(`/series/lookup?term=${lookupTerm(imdb)}`);
     if (!lookup) throw new Error('series not found');
     let id = lookup.id;
     if (!id) {
@@ -179,7 +198,7 @@ export function createBridge({ config, radarr, sonarr, now = Date.now, sleep = d
         ...lookup,
         qualityProfileId,
         rootFolderPath,
-        seriesType: 'standard',
+        seriesType: isAnime || lookup.genres?.includes('Anime') ? 'anime' : 'standard',
         seasonFolder: true,
         monitored: true,
         addOptions: { monitor: 'none', searchForMissingEpisodes: false },
@@ -193,16 +212,23 @@ export function createBridge({ config, radarr, sonarr, now = Date.now, sleep = d
       }
       await sleep(config.seriesSettleMs);
     }
+    const running = runningNumber(wanted);
+    if (running !== undefined) {
+      season = (await episodeByRunningNumber(id, running))?.seasonNumber;
+      if (season === undefined) throw new Error(`episode ${running} does not exist`);
+    }
     const series = await sonarr.get(`/series/${id}`);
     const target = series.seasons.find((s) => s.seasonNumber === season);
     if (!target) throw new Error(`season ${season} does not exist`);
-    if (!target.monitored) {
+    if (!target.monitored || !series.monitored) {
       target.monitored = true;
+      series.monitored = true; // otherwise Sonarr never looks for what is still missing
       await sonarr.put(`/series/${id}`, series);
     }
     const unmonitored = (await sonarr.get(`/episode?seriesId=${id}`)).filter((e) => e.seasonNumber === season && !e.monitored);
     if (unmonitored.length) await sonarr.put('/episode/monitor', { episodeIds: unmonitored.map((e) => e.id), monitored: true });
     const search = await sonarr.post('/command', { name: 'SeasonSearch', seriesId: id, seasonNumber: season });
+    if (season !== wanted) markRequested(seasonKey(imdb, season)); // from now on the title is listed under its season
     if (config.followUp) track(followUpSeason(imdb, id, season, search));
   }
 
@@ -221,7 +247,7 @@ export function createBridge({ config, radarr, sonarr, now = Date.now, sleep = d
   }
 
   async function removeSeason(imdb, season) {
-    const [series] = await sonarr.get(`/series/lookup?term=imdb:${imdb}`);
+    const [series] = await sonarr.get(`/series/lookup?term=${lookupTerm(imdb)}`);
     if (!series?.id) return;
     const files = (await sonarr.get(`/episodefile?seriesId=${series.id}`)).filter((f) => f.seasonNumber === season);
     if (files.length) await sonarr.delete('/episodefile/bulk', { episodeFileIds: files.map((f) => f.id) });
@@ -230,26 +256,38 @@ export function createBridge({ config, radarr, sonarr, now = Date.now, sleep = d
     if (monitored.length) await sonarr.put('/episode/monitor', { episodeIds: monitored.map((e) => e.id), monitored: false });
   }
 
-  async function seriesStreams(imdb, season, episode, actionUrl) {
+  async function seriesStreams(imdb, season, episode, actionUrl, isAnime) {
+    const running = runningNumber(season);
     const { state, pct } = await seriesState(imdb, season, episode);
     if (state === 'unknown') return [];
     if (state === 'have') return deleteEntries('season', imdb, season, actionUrl);
-    if (state === 'new') return [entry(t.action, t.seasonDetail(season), actionUrl('season', imdb, season))];
+    if (state === 'new') return [entry(t.action, running === undefined ? t.seasonDetail(season) : t.episodeDetail(running), actionUrl(isAnime ? 'anime' : 'season', imdb, season))];
     if (state === 'downloading') return [entry(t.downloading(pct), `${t.downloadingSeason(season, pct)}\n${doneHint}`, actionUrl('wait'))];
-    if (state === 'notfound') return [entry(t.notFound, t.notFoundSeason(season), actionUrl('season', imdb, season))];
-    return [entry(t.requested, `${t.requestedSeason(season)}\n${doneHint}`, actionUrl('wait'))];
+    if (state === 'notfound') return [entry(t.notFound, t.notFoundSeason(season), actionUrl(isAnime ? 'anime' : 'season', imdb, season))];
+    return [entry(t.requested, `${running === undefined ? t.requestedSeason(season) : t.requestedMovie}\n${doneHint}`, actionUrl('wait'))];
   }
 
   return {
     hasMovies: Boolean(radarr),
     hasSeries: Boolean(sonarr),
+    hasKitsu: Boolean(anime),
 
     // Resolves when every follow-up check has finished (used by the tests).
     settled: () => Promise.all([...background]),
 
-    // `id` is the Stremio id: "tt0063350" for a movie, "tt7366338:1:2" for season 1 episode 2.
+    // `id` is the Stremio id: "tt0063350" for a movie, "tt7366338:1:2" for season 1 episode 2, "kitsu:199:58" for an anime.
     async streams(type, id, actionUrl) {
       try {
+        if (isKitsu(id)) {
+          const found = anime && (await anime.locate(type, id));
+          if (!found) return [];
+          if (type === 'movie' && radarr) return await movieStreams(found.id, actionUrl);
+          if (type === 'series' && sonarr) {
+            const { season, episode } = await placeAnime(found);
+            return await seriesStreams(found.id, season, episode, actionUrl, true);
+          }
+          return [];
+        }
         const [imdb, seasonStr, episodeStr] = id.split(':');
         if (type === 'movie' && radarr) return await movieStreams(imdb, actionUrl);
         if (type === 'series' && sonarr) return await seriesStreams(imdb, Number(seasonStr), Number(episodeStr), actionUrl);
@@ -268,7 +306,7 @@ export function createBridge({ config, radarr, sonarr, now = Date.now, sleep = d
       notFound.delete(key);
       try {
         if (kind === 'movie') await requestMovie(imdb);
-        else await requestSeason(imdb, season);
+        else await requestSeason(imdb, season, kind === 'anime');
       } catch (err) {
         requested.delete(key);
         throw err;

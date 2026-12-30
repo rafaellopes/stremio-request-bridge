@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { ConfigError, loadConfig } from './config.js';
 import { Arr } from './arr.js';
+import { AnimeIds } from './anime.js';
 import { createBridge } from './bridge.js';
 import { createServer } from './server.js';
 
@@ -19,6 +20,7 @@ const bridge = createBridge({
   config,
   radarr: config.radarr && new Arr(config.radarr),
   sonarr: config.sonarr && new Arr(config.sonarr),
+  anime: config.aiostreams && new AnimeIds(config.aiostreams),
 });
 
 createServer({ config, bridge }).listen(config.port, config.host, () => {

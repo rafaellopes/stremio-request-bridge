@@ -73,6 +73,7 @@ All settings are environment variables. `.env.example` has the full list with co
 | `SONARR_URL`, `SONARR_API_KEY` | | Enables series (requests a whole season) |
 | `RADARR_ROOT_FOLDER`, `SONARR_ROOT_FOLDER` | first one the app reports | Where new titles are stored |
 | `RADARR_QUALITY_PROFILE`, `SONARR_QUALITY_PROFILE` | first one the app reports | Id or name of the profile |
+| `AIOSTREAMS_URL` | | Enables Kitsu ids, see [Anime](#anime) |
 | `LOCALE` | `en` | `en` or `pt` |
 | `SOURCE_NAME` | `Request` | Left column of the stream entry |
 | `ALLOW_DELETE` | `false` | Adds the two-step "Delete from server" entry for downloaded titles |
@@ -81,6 +82,12 @@ All settings are environment variables. `.env.example` has the full list with co
 | `GLOBAL_LIMIT_PER_HOUR` | `60` | Requests across all clients, `0` disables |
 
 Tip: set the quality profile in Radarr/Sonarr with a size limit, so a request can never pick an enormous release.
+
+## Anime
+
+Most anime catalogs use Kitsu ids, which Radarr and Sonarr do not know. Kitsu also counts differently: every season is a title of its own, and long shows are counted straight through. Set `AIOSTREAMS_URL` to the address of an [AIOStreams](https://github.com/Viren070/AIOStreams) instance, for example `http://aiostreams:3000`, and the addon asks it which season an episode belongs to. That needs no login.
+
+New anime are added to Sonarr with the series type *Anime*. Titles that AIOStreams cannot match get no Request entry.
 
 ## Security
 
@@ -98,7 +105,7 @@ The addon needs no access to your media files, only to the Radarr/Sonarr API. Wi
 
 ## Limitations
 
-- Movies and TV series that have an IMDb id (what Stremio uses). Series are requested one season at a time.
+- Movies and TV series that have an IMDb id (what Stremio uses), and anime with a Kitsu id. Series are requested one season at a time.
 - Developed against Radarr v6 and Sonarr v4 (API v3). Other versions are untested.
 - No web interface and no per-user permissions: whoever has the manifest URL can request.
 - It reports progress from Radarr/Sonarr when the title page opens, it does not push updates.
