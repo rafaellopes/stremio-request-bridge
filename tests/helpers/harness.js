@@ -1,5 +1,6 @@
 import http from 'node:http';
 import { loadConfig } from '../../src/config.js';
+import { AnimeIds } from '../../src/anime.js';
 import { Arr } from '../../src/arr.js';
 import { createBridge } from '../../src/bridge.js';
 import { createServer } from '../../src/server.js';
@@ -35,7 +36,7 @@ const rootFolders = [{ path: '/data/movies' }];
 
 export async function startRadarrMock() {
   const state = { nextId: 1, movies: new Map(), queue: [], releaseAvailable: false }; // movies by imdb id
-  const catalog = { tt1: 'Public Domain Film', tt2: 'Another Film', tt3: 'Third Film' };
+  const catalog = { tt1: 'Public Domain Film', tt2: 'Another Film', tt3: 'Third Film', 'tmdb:44': 'Film Without IMDb Id' };
   const mock = await startMock((method, path, params, body) => {
     if (path === '/qualityprofile') return profiles;
     if (path === '/rootfolder') return rootFolders;
@@ -77,19 +78,20 @@ export async function startRadarrMock() {
 export async function startSonarrMock() {
   // packAvailable: a season search grabs a season pack. episodesAvailable: a per-episode search grabs the episodes.
   const state = { nextId: 1, series: new Map(), episodes: [], queue: [], files: [], packAvailable: false, episodesAvailable: false };
-  const catalog = { tt10: 'Some Show' };
+  const catalog = { tt10: 'Some Show', 'tvdb:76666': 'Long Anime' };
   const mock = await startMock((method, path, params, body) => {
     if (path === '/qualityprofile') return profiles;
     if (path === '/rootfolder') return [{ path: '/data/shows' }];
     if (path === '/series/lookup') {
       const imdb = params.get('term').replace('imdb:', '');
       if (!catalog[imdb]) return [];
-      return [state.series.get(imdb) || { title: catalog[imdb], imdbId: imdb, seasons: [{ seasonNumber: 1, monitored: false }] }];
+      return [state.series.get(imdb) || { title: catalog[imdb], imdbId: imdb, genres: state.genres, seasons: [1, 2].map((n) => ({ seasonNumber: n, monitored: false })) }];
     }
     if (path === '/series' && method === 'POST') {
       const series = { ...body, id: state.nextId++ };
       state.series.set(body.imdbId, series);
-      state.episodes = [1, 2, 3].map((n) => ({ id: n, seriesId: series.id, seasonNumber: 1, episodeNumber: n, monitored: false, hasFile: false }));
+      const episode = (id, seasonNumber, episodeNumber) => ({ id, seriesId: series.id, seasonNumber, episodeNumber, absoluteEpisodeNumber: id, monitored: false, hasFile: false });
+      state.episodes = [episode(1, 1, 1), episode(2, 1, 2), episode(3, 1, 3), ...(body.imdbId === 'tt10' ? [] : [episode(4, 2, 1), episode(5, 2, 2)])];
       return series;
     }
     const byId = path.match(/^\/series\/(\d+)$/);
@@ -118,16 +120,33 @@ export async function startSonarrMock() {
   return { ...mock, state };
 }
 
+// Answers like /api/v1/anime of AIOStreams, with real entries.
+async function startAiostreamsMock() {
+  const none = { seasonNumber: null, fromEpisode: null, absoluteOrder: false };
+  const entries = {
+    199: { mappings: { imdbId: 'tt0088509', thetvdbId: 76666 }, tvdb: { ...none, absoluteOrder: true }, imdb: { title: 'Dragon Ball' } },
+    8671: { mappings: { imdbId: 'tt2560140', thetvdbId: 76666 }, tvdb: { ...none, seasonNumber: 2 }, imdb: { seasonNumber: 2, fromEpisode: 1 } },
+    44240: { mappings: { imdbId: 'tt2560140', thetvdbId: 76666 }, tvdb: { ...none, seasonNumber: 4, fromEpisode: 17 }, imdb: { seasonNumber: 4, fromEpisode: 17 } },
+    300: { mappings: { imdbId: 'tt10', thetvdbId: null }, tvdb: null, imdb: { seasonNumber: 1, fromEpisode: 1 } },
+    301: { mappings: { imdbId: 'tt10', thetvdbId: 76666 }, tvdb: none, imdb: null },
+    176: { mappings: { imdbId: 'tt1', thetvdbId: null }, tvdb: none, imdb: { title: 'Film' } },
+    177: { mappings: { imdbId: null, themoviedbId: 44 }, tvdb: null, imdb: null },
+  };
+  return startMock((method, path, params) => (path === '/api/v1/anime' && params.get('idType') === 'kitsuId' ? { success: true, data: entries[params.get('idValue')] ?? null } : undefined));
+}
+
 // Starts the real bridge + HTTP server against fresh mocks. Returns helpers for the tests.
-export async function startHarness({ radarr = true, sonarr = false, env = {} } = {}) {
+export async function startHarness({ radarr = true, sonarr = false, aiostreams = false, env = {} } = {}) {
   const radarrMock = radarr ? await startRadarrMock() : null;
   const sonarrMock = sonarr ? await startSonarrMock() : null;
+  const aiostreamsMock = aiostreams ? await startAiostreamsMock() : null;
   let clock = 1_000_000;
   const config = loadConfig({
     PUBLIC_URL: 'https://addon.example.test',
     ACCESS_TOKEN: TOKEN,
     ...(radarrMock && { RADARR_URL: radarrMock.url, RADARR_API_KEY: 'r-key' }),
     ...(sonarrMock && { SONARR_URL: sonarrMock.url, SONARR_API_KEY: 's-key' }),
+    ...(aiostreamsMock && { AIOSTREAMS_URL: `${aiostreamsMock.url}/` }),
     SERIES_SETTLE_MS: '0',
     SERIES_POLL_MS: '0',
     FOLLOW_UP: 'false', // tests that exercise the follow-up checks turn it on
@@ -138,6 +157,7 @@ export async function startHarness({ radarr = true, sonarr = false, env = {} } =
     config,
     radarr: radarrMock && new Arr(config.radarr),
     sonarr: sonarrMock && new Arr(config.sonarr),
+    anime: aiostreamsMock && new AnimeIds(config.aiostreams),
     now: () => clock,
     sleep: async () => {},
   });
@@ -160,6 +180,7 @@ export async function startHarness({ radarr = true, sonarr = false, env = {} } =
       await new Promise((resolve) => server.close(resolve));
       await radarrMock?.close();
       await sonarrMock?.close();
+      await aiostreamsMock?.close();
     },
   };
 }

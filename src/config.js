@@ -81,6 +81,8 @@ export function loadConfig(env = process.env) {
     globalLimitPerHour,
     radarr,
     sonarr,
+    // Optional: translates Kitsu ids, which most anime catalogs use.
+    aiostreams: env.AIOSTREAMS_URL ? { url: stripSlash(env.AIOSTREAMS_URL) } : null,
     // Sonarr loads episodes asynchronously after a series is added; these control how long we wait for them.
     seriesSettleMs: int(env.SERIES_SETTLE_MS, 4000),
     seriesPollMs: int(env.SERIES_POLL_MS, 1500),

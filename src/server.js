@@ -11,8 +11,8 @@ const version = pkg.version;
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' };
 const NO_STORE = { 'Cache-Control': 'no-store' };
 
-const IMDB = /^tt\d{1,10}$/;
-const STREAM_ID = /^tt\d{1,10}(?::\d{1,3}:\d{1,4})?$/;
+const TITLE_ID = /^(?:tt|tvdb|tmdb)\d{1,10}$/;
+const STREAM_ID = /^(?:tt\d{1,10}(?::\d{1,3}:\d{1,4})?|kitsu:\d{1,10}(?::\d{1,4})?)$/;
 
 function sameToken(candidate, expectedDigest) {
   const digest = createHash('sha256').update(candidate).digest();
@@ -31,13 +31,13 @@ export function createServer({ config, bridge, now = Date.now }) {
     description: 'Request a title on your Radarr/Sonarr from the Stremio stream list, and watch the progress there.',
     resources: ['stream'],
     types: [...(bridge.hasMovies ? ['movie'] : []), ...(bridge.hasSeries ? ['series'] : [])],
-    idPrefixes: ['tt'],
+    idPrefixes: ['tt', ...(bridge.hasKitsu ? ['kitsu:'] : [])],
     catalogs: [],
   };
 
   const actionUrl = (kind, imdb, season) => {
     if (kind === 'movie') return `${base}/do/movie/${imdb}`;
-    if (kind === 'season') return `${base}/do/season/${imdb}/${season}`;
+    if (kind === 'season' || kind === 'anime') return `${base}/do/${kind}/${imdb}/${season}`;
     if (kind === 'delete-movie') return `${base}/do/delete/movie/${imdb}`;
     if (kind === 'delete-season') return `${base}/do/delete/season/${imdb}/${season}`;
     if (kind === 'confirm-movie') return `${base}/do/confirm-delete/movie/${imdb}`;
@@ -108,10 +108,12 @@ export function createServer({ config, bridge, now = Date.now }) {
 
     if ((m = /^\/notice\/(ok|wait|err)\.mp4$/.exec(route))) return sendNotice(req, res, m[1]);
 
-    if ((m = /^\/do\/(movie|season)\/(tt\d+)(?:\/(\d+))?$/.exec(route))) {
+    if ((m = /^\/do\/(movie|season|anime)\/([a-z]+\d+)(?:\/(e?\d{1,4}))?$/.exec(route))) {
       const [, kind, imdb, seasonStr] = m;
-      const season = seasonStr === undefined ? undefined : Number(seasonStr);
-      if (!IMDB.test(imdb) || (kind === 'season' && !(season >= 0 && season < 1000)) || (kind === 'movie' && season !== undefined)) return notFound(res);
+      const running = seasonStr?.startsWith('e'); // "e58": the season with episode 58
+      const season = seasonStr === undefined || running ? seasonStr : Number(seasonStr);
+      const validSeason = kind === 'movie' ? season === undefined : running ? kind === 'anime' : season >= 0 && season < 1000;
+      if (!TITLE_ID.test(imdb) || !validSeason) return notFound(res);
       // Players probe the URL (HEAD, range requests) before playing: only a real GET may trigger a request.
       if (req.method !== 'GET') return sendNotice(req, res, 'ok');
       if (!perIp.allow(clientIp(req)) || !global.allow('all')) {
@@ -130,11 +132,11 @@ export function createServer({ config, bridge, now = Date.now }) {
 
     // Deleting is off unless ALLOW_DELETE is set, and then needs two separate URLs: "delete" only arms, and only the
     // "confirm" URL (offered for a minute after arming) deletes. Both ignore anything but a real GET.
-    if ((m = /^\/do\/(confirm-)?delete\/(movie|season)\/(tt\d+)(?:\/(\d+))?$/.exec(route))) {
+    if ((m = /^\/do\/(confirm-)?delete\/(movie|season)\/([a-z]+\d+)(?:\/(\d+))?$/.exec(route))) {
       if (!config.allowDelete) return notFound(res);
       const [, confirm, kind, imdb, seasonStr] = m;
       const season = seasonStr === undefined ? undefined : Number(seasonStr);
-      if (!IMDB.test(imdb) || (kind === 'season' && !(season >= 0 && season < 1000)) || (kind === 'movie' && season !== undefined)) return notFound(res);
+      if (!TITLE_ID.test(imdb) || (kind === 'season' && !(season >= 0 && season < 1000)) || (kind === 'movie' && season !== undefined)) return notFound(res);
       if (req.method !== 'GET') return sendNotice(req, res, confirm ? 'deleted' : 'confirm');
       if (!perIp.allow(clientIp(req)) || !global.allow('all')) {
         console.warn('rate limit hit on delete endpoint');
